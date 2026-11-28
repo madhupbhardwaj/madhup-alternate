@@ -10,7 +10,7 @@ const store = {
 };
 
 /* ---------- Time of day in India ----------
-   Used for the avatar's sleepiness and the grass banner's light.
+   Used for the avatar's sleepiness.
    For testing, add ?t=dawn, ?t=day, ?t=dusk or ?t=night to the address. */
 const TIME_TEST = { dawn: 6.5, day: 12, dusk: 18, night: 23.5 }[new URLSearchParams(location.search).get('t')];
 function istHour() {
@@ -187,6 +187,35 @@ const sfx = (() => {
       if (!ready()) return;
       mallet(783.99, { gain: 0.07, dur: 0.5 });
       mallet(1174.66, { gain: 0.06, dur: 0.8, delay: 0.09 });
+    },
+    // pencil scratch: thin, bright, papery noise grains. `level` (0..1) follows pen speed.
+    scratch(level) {
+      if (!ready() || level <= 0.02) return;
+      const grains = 1 + Math.round(level * 3);
+      for (let i = 0; i < grains; i++)
+        burst({ freq: 3200 + Math.random() * 4200, q: 0.9 + Math.random() * 1.4, dur: 0.008 + Math.random() * 0.02, gain: (0.012 + Math.random() * 0.03) * (0.35 + level) });
+      if (Math.random() < 0.3) burst({ freq: 1400 + Math.random() * 600, q: 1.2, dur: 0.03, gain: 0.012 * (0.4 + level) });
+    },
+    // a loop closed: a small two-note chime that climbs a little with each loop
+    loopChime(n = 1) {
+      if (!ready()) return;
+      const scale = [659.25, 783.99, 880, 1046.5, 1174.66];
+      const f = scale[(n - 1) % scale.length];
+      mallet(f, { gain: 0.06, dur: 0.9 });
+      mallet(f * 1.5, { gain: 0.045, dur: 1.1, delay: 0.07 });
+    },
+    // balloon pop: a sharp snap of noise and a quick falling blip
+    balloonPop() {
+      if (!ready()) return;
+      burst({ freq: 2400, q: 0.7, dur: 0.035, gain: 0.14 });
+      burst({ freq: 300, q: 1, dur: 0.05, gain: 0.08, type: 'lowpass' });
+      tone(900, { to: 260, dur: 0.06, gain: 0.05 });
+    },
+    // wiping the page clean: a soft eraser swish
+    wipe() {
+      if (!ready()) return;
+      for (let i = 0; i < 6; i++)
+        setTimeout(() => burst({ freq: 900 + Math.random() * 1800, q: 0.6, dur: 0.07, gain: 0.05 }), i * 35);
     },
     // rustle: a handful of tiny filtered-noise grains, like brushing through leaves.
     // `level` (0..1) follows how fast the cursor moves: faster = louder, denser, brighter.
@@ -518,8 +547,7 @@ syncSoundLabel();
 })();
 
 /* ---------- Volume card ----------
-   The speaker icon opens a small card: ten ink strokes (like the grass
-   banner) rising in height. Click or drag across them to set the volume;
+   The speaker icon opens a small card: ten ink strokes rising in height. Click or drag across them to set the volume;
    each step plays a bubble at that volume and pitch, so you hear it as you go. */
 const STEPS = 10;
 let syncVolume = () => {};
@@ -1004,53 +1032,29 @@ function tick() {
 if (clock) { tick(); setInterval(tick, 15000); }
 if ($('year')) $('year').textContent = new Date().getFullYear();
 
-/* ---------- Tall grass banner ----------
-   Thin ink blades sway in a gentle breeze. Moving the cursor (or a finger)
-   through them pushes them aside, and they rustle: the faster you move,
-   the louder and brighter the rustle. */
+/* ---------- Doodle banner ----------
+   Move the cursor (or drag a finger) across the paper and it leaves a pen
+   line that slowly fades. The pen scratches as it draws: faster = louder.
+   Close a loop and it chimes, lifts off the page like a balloon and pops
+   at the top. Shake the cursor quickly from side to side to wipe it clean. */
 (() => {
   const canvas = $('field');
   if (!canvas) return;
   const g = canvas.getContext('2d');
-  let W = 0, H = 0, dpr = 1, blades = [], visible = true, t = 0, last = 0;
-  // the light follows the time of day in India: morning dew, sunset glow, fireflies at night
-  const chip = document.querySelector('.banner .chip');
-  let phase = 'day', flies = [];
-  function updatePhase() {
-    const h = istHour();
-    phase = h >= 5 && h < 8 ? 'morning' : h >= 8 && h < 17 ? 'day' : h >= 17 && h < 19.5 ? 'sunset' : 'night';
-    if (chip) chip.textContent = phase === 'day' ? 'tall grass' : `tall grass · ${phase}`;
-    canvas.setAttribute('aria-label', `A field of tall grass at ${phase === 'day' ? 'midday' : phase} in India, swaying in the wind. Move the cursor through it to make it rustle.`);
-  }
-  function makeFlies() {
-    flies = Array.from({ length: Math.round(W / 45) }, () => ({
-      x: Math.random() * W, y: H * (0.25 + Math.random() * 0.6), p: Math.random() * 6.3, s: 0.4 + Math.random() * 0.6,
-    }));
-  }
-  let ink = '#8a8a84', inkDark = '#3d3d39';
-  const pointer = { x: -999, y: -999, vx: 0, speed: 0, inside: false, lastMove: 0 };
+  const note = document.querySelector('.banner .note');
+  let W = 0, H = 0, dpr = 1, visible = true, last = 0;
+  let ink = '#1a1a18', soft = '#6f6f69';
+  const FADE = 1.8;                 // seconds a line stays before it's gone
+  let pts = [];                     // the live trail: {x, y, t, w, gap}
+  let shapes = [];                  // closed loops floating away
+  let bits = [];                    // little ink specks from a pop
+  let wipe = 0;                     // 1 → 0 while the page is being wiped
+  let loops = 0;
 
   function readInk() {
     const cs = getComputedStyle(root);
-    ink = cs.getPropertyValue('--muted').trim() || ink;
-    inkDark = cs.getPropertyValue('--text').trim() || inkDark;
-  }
-  function makeBlades() {
-    const n = Math.round(W / 3.6);
-    blades = Array.from({ length: n }, (_, i) => {
-      const x = (i + Math.random() * 0.9) * (W / n);
-      return {
-        x,
-        h: H * (0.32 + Math.random() * 0.5) * (0.85 + 0.15 * Math.sin(x / W * 6.3 + 1)),  // gentle hills of height
-        lean: (Math.random() - 0.5) * 0.25,     // natural resting tilt
-        stiff: 0.06 + Math.random() * 0.05,     // spring back strength
-        phase: Math.random() * Math.PI * 2,
-        a: 0, v: 0,                             // bend angle and its speed
-        w: 0.7 + Math.random() * 0.8,
-        dark: Math.random() < 0.28,
-        dew: Math.random() < 0.35,
-      };
-    });
+    ink = cs.getPropertyValue('--text').trim() || ink;
+    soft = cs.getPropertyValue('--muted').trim() || soft;
   }
   function resize() {
     dpr = Math.min(devicePixelRatio || 1, 2);
@@ -1058,115 +1062,175 @@ if ($('year')) $('year').textContent = new Date().getFullYear();
     W = r.width; H = r.height;
     canvas.width = W * dpr; canvas.height = H * dpr;
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    makeBlades(); makeFlies(); draw();
+    draw(performance.now() / 1000);
   }
 
-  function step(dt) {
-    t += dt;
-    const k = Math.min(dt * 60, 3);              // frame-rate independent
-    for (const b of blades) {
-      // breeze: slow travelling waves across the field
-      const wind = 0.07 * Math.sin(t * 0.9 + b.x * 0.012 + b.phase * 0.3) + 0.04 * Math.sin(t * 2.1 + b.x * 0.03);
-      let force = (wind + b.lean - b.a) * b.stiff;
-      // the cursor pushes blades it passes through, in the direction it's moving
-      if (pointer.inside) {
-        const dx = b.x - pointer.x, tipY = H - b.h;
-        if (Math.abs(dx) < 34 && pointer.y > tipY - 10) {
-          const near = 1 - Math.abs(dx) / 34;
-          force += pointer.vx * 0.0025 * near + Math.sign(dx || 1) * 0.02 * near;
-        }
+  // ---- drawing ----
+  const now = () => performance.now() / 1000;
+  function addPoint(x, y, speed, gap) {
+    // a real pen: slow strokes are thick, fast strokes thin out
+    const w = Math.max(1.2, Math.min(3.6, 3.8 - speed * 1.6));
+    const p = pts[pts.length - 1];
+    if (p && !gap && Math.hypot(x - p.x, y - p.y) < 2) return;
+    pts.push({ x, y, t: now(), w: p && !gap ? p.w * 0.6 + w * 0.4 : w, gap });
+    findLoop();
+  }
+
+  // A loop: the newest point comes back near an earlier point of the same stroke.
+  function findLoop() {
+    const n = pts.length - 1, a = pts[n];
+    if (n < 12) return;
+    let len = 0;
+    for (let i = n - 1; i >= 0; i--) {
+      const p = pts[i], q = pts[i + 1];
+      if (q.gap) return;                                   // only within one stroke
+      len += Math.hypot(q.x - p.x, q.y - p.y);
+      if (len > 90 && n - i > 10 && Math.hypot(a.x - p.x, a.y - p.y) < 14) {
+        const ring = pts.slice(i, n + 1).map(({ x, y }) => ({ x, y }));
+        if (Math.abs(area(ring)) > 900) { lift(ring); pts = pts.slice(n); pts[0].gap = true; }
+        return;
       }
-      b.v = (b.v + force * k) * Math.pow(0.9, k);
-      b.a = Math.max(-1.1, Math.min(1.1, b.a + b.v * k));
     }
   }
-  function sky() {
-    const dark = root.dataset.theme === 'dark';
-    const tints = {
-      morning: [['rgba(255,214,170,', dark ? .16 : .38], ['rgba(255,240,220,', 0]],
-      sunset:  [['rgba(255,138,80,', dark ? .22 : .34], ['rgba(255,196,140,', dark ? .08 : .14]],
-      night:   [['rgba(18,26,58,', dark ? .45 : .62], ['rgba(18,26,58,', dark ? .2 : .32]],
-    }[phase];
-    if (!tints) return;
-    const grad = g.createLinearGradient(0, 0, 0, H);
-    grad.addColorStop(0, tints[0][0] + tints[0][1] + ')');
-    grad.addColorStop(1, tints[1][0] + tints[1][1] + ')');
-    g.fillStyle = grad; g.fillRect(0, 0, W, H);
+  function area(r) {
+    let s = 0;
+    for (let i = 0; i < r.length; i++) { const p = r[i], q = r[(i + 1) % r.length]; s += p.x * q.y - q.x * p.y; }
+    return s / 2;
   }
-  function fireflies() {
-    for (const f of flies) {
-      const x = f.x + Math.sin(t * f.s + f.p) * 18, y = f.y + Math.cos(t * f.s * 0.8 + f.p * 1.3) * 10;
-      const glow = 0.35 + 0.65 * Math.max(0, Math.sin(t * 1.6 * f.s + f.p * 2));
-      const r = g.createRadialGradient(x, y, 0, x, y, 7);
-      r.addColorStop(0, `rgba(255,236,140,${(0.95 * glow).toFixed(3)})`);
-      r.addColorStop(1, 'rgba(255,236,140,0)');
-      g.fillStyle = r; g.fillRect(x - 7, y - 7, 14, 14);
+  function lift(ring) {
+    let cx = 0, cy = 0;
+    ring.forEach(p => { cx += p.x; cy += p.y; });
+    cx /= ring.length; cy /= ring.length;
+    shapes.push({
+      ring: ring.map(p => ({ x: p.x - cx, y: p.y - cy })),
+      x: cx, y: cy, t: now(), vy: 0, spin: (Math.random() - 0.5) * 0.6, a: 0,
+      sway: Math.random() * 6.3, top: -30 + Math.random() * 20,
+    });
+    loops++;
+    sfx.loopChime(loops);
+    if (note && loops === 1) note.innerHTML = note.dataset.after;
+  }
+  function pop(s) {
+    sfx.balloonPop();
+    for (let i = 0; i < 14; i++) {
+      const a = Math.random() * 6.3, v = 40 + Math.random() * 90;
+      bits.push({ x: s.x, y: s.y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, t: now() });
     }
   }
-  function draw() {
+
+  // ---- each frame ----
+  function step(dt, t) {
+    pts = pts.filter(p => t - p.t < FADE);
+    for (const s of shapes) {
+      const age = t - s.t;
+      if (age < 0.35) continue;                            // a little pause, then it lifts
+      s.vy = Math.min(s.vy + 160 * dt, 140);
+      s.y -= s.vy * dt;
+      s.x += Math.sin(age * 2.4 + s.sway) * 18 * dt;
+      s.a += s.spin * dt;
+      if (s.y < s.top) { pop(s); s.done = true; }
+    }
+    shapes = shapes.filter(s => !s.done);
+    bits = bits.filter(b => t - b.t < 0.5);
+    bits.forEach(b => { b.x += b.vx * dt; b.y += b.vy * dt; b.vx *= 0.92; b.vy *= 0.92; });
+    if (wipe > 0) wipe = Math.max(0, wipe - dt * 2.2);
+  }
+  function draw(t) {
     g.clearRect(0, 0, W, H);
-    sky();
-    g.lineCap = 'round';
-    for (const pass of [false, true]) {          // light blades behind, darker ones in front
-      g.strokeStyle = pass ? inkDark : ink;
-      g.globalAlpha = pass ? 0.75 : 0.9;
-      for (const b of blades) {
-        if (b.dark !== pass) continue;
-        const tipX = b.x + Math.sin(b.a) * b.h, tipY = H - Math.cos(b.a) * b.h;
-        const midX = b.x + Math.sin(b.a * 0.45) * b.h * 0.55, midY = H - b.h * 0.55;
-        g.lineWidth = b.w;
-        g.beginPath(); g.moveTo(b.x, H + 2); g.quadraticCurveTo(midX, midY, tipX, tipY); g.stroke();
-        if (phase === 'morning' && b.dew) {               // a drop of dew on the tip
-          g.save(); g.globalAlpha = 0.95; g.fillStyle = 'rgba(190,225,255,.95)';
-          g.beginPath(); g.arc(tipX, tipY + 1.5, 1.6, 0, 7); g.fill(); g.restore();
-        }
-      }
+    g.lineCap = 'round'; g.lineJoin = 'round';
+    g.strokeStyle = ink;
+    // the trail, segment by segment so each part fades with its own age
+    for (let i = 1; i < pts.length; i++) {
+      const p = pts[i - 1], q = pts[i];
+      if (q.gap) continue;
+      const life = 1 - (t - q.t) / FADE;
+      g.globalAlpha = Math.max(0, life) * 0.9;
+      g.lineWidth = q.w * (0.55 + 0.45 * life);
+      g.beginPath(); g.moveTo(p.x, p.y); g.lineTo(q.x, q.y); g.stroke();
+    }
+    // floating loops: outlined in ink, filled with the site's hatch
+    for (const s of shapes) {
+      g.save();
+      g.translate(s.x, s.y); g.rotate(s.a);
+      const grow = Math.min(1, (t - s.t) / 0.25);
+      g.scale(1 + 0.06 * Math.sin(grow * Math.PI), 1 + 0.06 * Math.sin(grow * Math.PI));
+      g.beginPath();
+      s.ring.forEach((p, i) => (i ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y)));
+      g.closePath();
+      g.globalAlpha = 0.9; g.lineWidth = 2; g.stroke();
+      g.clip();
+      g.globalAlpha = 0.35; g.lineWidth = 1; g.strokeStyle = soft;
+      g.beginPath();
+      for (let k = -400; k < 400; k += 6) { g.moveTo(k - 200, -200); g.lineTo(k + 200, 200); }
+      g.stroke();
+      g.restore();
+      g.strokeStyle = ink;
+    }
+    // pop specks
+    g.fillStyle = ink;
+    for (const b of bits) {
+      g.globalAlpha = Math.max(0, 1 - (t - b.t) / 0.5);
+      g.beginPath(); g.arc(b.x, b.y, 1.4, 0, 7); g.fill();
+    }
+    // the wipe: a soft paper-coloured sweep across the page
+    if (wipe > 0) {
+      g.globalAlpha = wipe * 0.5; g.fillStyle = getComputedStyle(canvas).backgroundColor;
+      g.fillRect(0, 0, W, H);
     }
     g.globalAlpha = 1;
-    if (phase === 'night') fireflies();
   }
-  function frame(now) {
-    const dt = Math.min((now - (last || now)) / 1000, 0.05); last = now;
-    if (visible) {
-      if (now - pointer.lastMove > 60) { pointer.vx *= 0.8; pointer.speed *= 0.8; }
-      step(dt); draw();
-    }
+  function frame(ms) {
+    const t = ms / 1000, dt = Math.min(t - (last || t), 0.05); last = t;
+    if (visible) { step(dt, t); draw(t); }
     requestAnimationFrame(frame);
   }
 
-  // cursor / finger tracking + rustle sound
-  let prev = null, lastRustle = 0;
-  function move(e) {
-    const r = canvas.getBoundingClientRect(), now = performance.now();
-    const x = e.clientX - r.left, y = e.clientY - r.top;
-    if (prev) {
-      const dt = Math.max(now - prev.t, 8);
-      pointer.vx = (x - prev.x) / dt * 16;      // px per frame-ish
-      pointer.speed = Math.hypot(x - prev.x, y - prev.y) / dt;   // px per ms
-    }
-    prev = { x, y, t: now };
-    Object.assign(pointer, { x, y, inside: true, lastMove: now });
-    // only rustle when actually moving through the grass (below the tallest tips)
-    const inGrass = y > H * 0.15;
-    if (inGrass && now - lastRustle > 28) {
-      lastRustle = now;
-      sfx.rustle(Math.min(1, pointer.speed / 1.4));
+  // ---- shake to clear: quick side-to-side swipes ----
+  let turns = [], dir = 0;
+  function shake(vx) {
+    if (Math.abs(vx) < 1.2) return;                        // only fast moves count
+    const d = Math.sign(vx), t = now();
+    if (d !== dir) { dir = d; turns.push(t); }
+    turns = turns.filter(x => t - x < 0.9);
+    if (turns.length >= 5 && (pts.length || shapes.length)) {
+      turns = [];
+      pts = []; shapes = []; bits = []; wipe = 1;
+      sfx.wipe();
+      if (note) note.innerHTML = note.dataset.wiped;
     }
   }
-  canvas.addEventListener('pointermove', move);
-  canvas.addEventListener('pointerdown', e => { prev = null; move(e); });
-  canvas.addEventListener('pointerleave', () => { pointer.inside = false; prev = null; });
-  canvas.addEventListener('pointercancel', () => { pointer.inside = false; prev = null; });
 
-  new MutationObserver(() => { readInk(); draw(); })
-    .observe(root, { attributes: true, attributeFilter: ['data-theme'] });
+  // ---- pointer: the cursor draws on hover; on phones a finger draws as it drags ----
+  let prev = null, lastScratch = 0;
+  function move(e) {
+    if (e.pointerType === 'touch' && !e.isPrimary) return;
+    const r = canvas.getBoundingClientRect(), ms = performance.now();
+    const x = e.clientX - r.left, y = e.clientY - r.top;
+    let speed = 0, vx = 0;
+    if (prev) {
+      const dt = Math.max(ms - prev.t, 8);
+      speed = Math.hypot(x - prev.x, y - prev.y) / dt;     // px per ms
+      vx = (x - prev.x) / dt;
+    }
+    addPoint(x, y, speed, !prev);
+    prev = { x, y, t: ms };
+    shake(vx);
+    if (speed > 0.05 && ms - lastScratch > 30) { lastScratch = ms; sfx.scratch(Math.min(1, speed / 1.6)); }
+  }
+  const lift_ = () => { prev = null; };
+  canvas.addEventListener('pointermove', e => { if (e.pointerType !== 'touch' || e.buttons || e.pressure) move(e); });
+  canvas.addEventListener('pointerdown', e => { prev = null; move(e); });
+  canvas.addEventListener('pointerup', lift_);
+  canvas.addEventListener('pointerleave', lift_);
+  canvas.addEventListener('pointercancel', lift_);
+
+  new MutationObserver(readInk).observe(root, { attributes: true, attributeFilter: ['data-theme'] });
+  matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', readInk);
   if ('IntersectionObserver' in window)
     new IntersectionObserver(([en]) => (visible = en.isIntersecting)).observe(canvas);
   addEventListener('resize', () => { clearTimeout(resize.t); resize.t = setTimeout(resize, 150); });
 
-  updatePhase(); setInterval(() => { updatePhase(); draw(); }, 60000);
   readInk(); resize();
-  if (reduceMotion) { draw(); return; }        // still grass, no animation
   requestAnimationFrame(frame);
 })();
 
